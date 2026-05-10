@@ -1,0 +1,493 @@
+asyncapi: 2.6.0
+
+info:
+  title: MedBook Event-Driven Integration API
+  version: 1.0.0
+  description: |
+    Асинхронний інтеграційний шар системи онлайн-запису до лікаря MedBook.
+    
+    Специфікація описує потік подій між мікросервісами:
+    - AppointmentService (видавець основних подій)
+    - ReminderService (видавець нагадувань)
+    - NotificationService (підписник + видавець підтвердження)
+    - AnalyticsService (підписник)
+    - AuditService (підписник)
+    
+    Брокер повідомлень: Apache Kafka
+    Гарантії доставки: at-least-once (ідемпотентна обробка на боці підписників)
+  contact:
+    name: MedBook Platform Team
+    email: platform@medbook.example.com
+  license:
+    name: Internal Use Only
+
+defaultContentType: application/json
+
+servers:
+  production:
+    url: kafka.medbook.internal:9092
+    protocol: kafka
+    description: Виробничий Kafka-кластер (3 брокери, реплікація 2)
+    security:
+      - saslScram: []
+    bindings:
+      kafka:
+        schemaRegistryUrl: https://schema-registry.medbook.internal
+        schemaRegistryVendor: confluent
+
+  staging:
+    url: kafka-staging.medbook.internal:9092
+    protocol: kafka
+    description: Staging-середовище для тестування та mocking
+    security:
+      - saslScram: []
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CHANNELS
+# У AsyncAPI 2.x channel = topic або queue.
+# publish  → хтось зовнішній публікує до цього топіка (app є споживачем)
+# subscribe → хтось зовнішній підписується на цей топік (app є виробником)
+# Нижче специфікація від імені кожного сервісу:
+# ─────────────────────────────────────────────────────────────────────────────
+
+channels:
+
+  # ───────────────────────────────────────────────
+  # Канал 1: Запис до лікаря створено
+  # ───────────────────────────────────────────────
+  medbook/appointments/created:
+    description: |
+      Публікується AppointmentService кожного разу, коли пацієнт
+      успішно записався до лікаря. Всі зацікавлені сервіси
+      підписуються на цей топік незалежно один від одного.
+    bindings:
+      kafka:
+        topic: medbook.appointments.created
+        partitions: 3
+        replicas: 2
+    publish:
+      operationId: publishAppointmentCreated
+      summary: Видавець — AppointmentService публікує подію створення запису
+      description: |
+        Операція виконується одразу після успішного збереження нового запису
+        в базі даних AppointmentService (transactional outbox pattern).
+      tags:
+        - name: appointments
+        - name: core-events
+      message:
+        $ref: '#/components/messages/AppointmentCreatedMessage'
+
+  # ───────────────────────────────────────────────
+  # Канал 2: Запис скасовано
+  # ───────────────────────────────────────────────
+  medbook/appointments/cancelled:
+    description: |
+      Публікується AppointmentService, коли статус запису змінюється
+      на cancelled (ініціатором може бути пацієнт або адміністратор).
+    bindings:
+      kafka:
+        topic: medbook.appointments.cancelled
+        partitions: 3
+        replicas: 2
+    publish:
+      operationId: publishAppointmentCancelled
+      summary: Видавець — AppointmentService публікує подію скасування запису
+      tags:
+        - name: appointments
+        - name: core-events
+      message:
+        $ref: '#/components/messages/AppointmentCancelledMessage'
+
+  # ───────────────────────────────────────────────
+  # Канал 3: Нагадування про прийом
+  # ───────────────────────────────────────────────
+  medbook/appointments/reminder:
+    description: |
+      Публікується ReminderService за 24 години та за 1 годину
+      до початку прийому. NotificationService підписується на цей
+      топік і формує повідомлення для пацієнта.
+    bindings:
+      kafka:
+        topic: medbook.appointments.reminder
+        partitions: 1
+        replicas: 2
+    subscribe:
+      operationId: receiveAppointmentReminder
+      summary: Підписник — NotificationService отримує нагадування для надсилання
+      description: |
+        NotificationService читає повідомлення з цього топіка і формує
+        email або SMS для пацієнта. Ідемпотентність забезпечується
+        перевіркою messageId у внутрішній таблиці delivered_reminders.
+      tags:
+        - name: reminders
+        - name: notifications
+      message:
+        $ref: '#/components/messages/AppointmentReminderMessage'
+
+  # ───────────────────────────────────────────────
+  # Канал 4: Підтвердження доставки нотифікації
+  # ───────────────────────────────────────────────
+  medbook/notifications/delivered:
+    description: |
+      Публікується NotificationService після отримання підтвердження
+      від поштового або SMS-провайдера. AuditService та
+      AppointmentService підписуються для ведення журналу доставки.
+    bindings:
+      kafka:
+        topic: medbook.notifications.delivered
+        partitions: 1
+        replicas: 2
+    publish:
+      operationId: publishNotificationDelivered
+      summary: Видавець — NotificationService підтверджує доставку
+      tags:
+        - name: notifications
+        - name: audit
+      message:
+        $ref: '#/components/messages/NotificationDeliveredMessage'
+
+# ─────────────────────────────────────────────────────────────────────────────
+# COMPONENTS
+# ─────────────────────────────────────────────────────────────────────────────
+
+components:
+
+  # ─────────────────────
+  # MESSAGES
+  # ─────────────────────
+  messages:
+
+    AppointmentCreatedMessage:
+      name: AppointmentCreatedMessage
+      title: Appointment Created
+      summary: Подія успішного створення запису до лікаря
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/EventHeaders'
+      payload:
+        $ref: '#/components/schemas/AppointmentCreatedPayload'
+      examples:
+        - name: TypicalAppointment
+          summary: Запис пацієнта до кардіолога
+          headers:
+            messageId: "msg-a1b2c3d4-e5f6-4789-abcd-ef0123456789"
+            correlationId: "req-0987654321abcdef"
+            timestamp: 1747080000000
+            version: "1"
+          payload:
+            appointmentId: "f1e2d3c4-b5a6-4789-9012-345678abcdef"
+            patientId: "a1b2c3d4-e5f6-4789-abcd-ef0123456789"
+            doctorId: "d9e8f7a6-b5c4-4321-9876-fedcba012345"
+            startTime: "2026-05-20T10:00:00+02:00"
+            endTime: "2026-05-20T10:30:00+02:00"
+            specialization: "Cardiology"
+            notes: "Турбує біль у грудях після фізичного навантаження."
+
+    AppointmentCancelledMessage:
+      name: AppointmentCancelledMessage
+      title: Appointment Cancelled
+      summary: Подія скасування запису до лікаря
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/EventHeaders'
+      payload:
+        $ref: '#/components/schemas/AppointmentCancelledPayload'
+      examples:
+        - name: PatientCancellation
+          summary: Пацієнт самостійно скасував запис
+          headers:
+            messageId: "msg-b2c3d4e5-f6a7-4890-bcde-f01234567890"
+            correlationId: "req-abcdef0123456789"
+            timestamp: 1747083600000
+            version: "1"
+          payload:
+            appointmentId: "f1e2d3c4-b5a6-4789-9012-345678abcdef"
+            patientId: "a1b2c3d4-e5f6-4789-abcd-ef0123456789"
+            doctorId: "d9e8f7a6-b5c4-4321-9876-fedcba012345"
+            cancelledBy: "patient"
+            cancelledAt: "2026-05-15T08:30:00+02:00"
+            reason: "Конфлікт у розкладі"
+
+    AppointmentReminderMessage:
+      name: AppointmentReminderMessage
+      title: Appointment Reminder
+      summary: Нагадування перед прийомом, сформоване ReminderService
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/EventHeaders'
+      payload:
+        $ref: '#/components/schemas/AppointmentReminderPayload'
+      examples:
+        - name: TwentyFourHourReminder
+          summary: Нагадування за 24 години до прийому
+          headers:
+            messageId: "msg-c3d4e5f6-a7b8-4901-cdef-012345678901"
+            correlationId: "appt-f1e2d3c4-b5a6-4789-9012-345678abcdef"
+            timestamp: 1747166400000
+            version: "1"
+          payload:
+            appointmentId: "f1e2d3c4-b5a6-4789-9012-345678abcdef"
+            patientId: "a1b2c3d4-e5f6-4789-abcd-ef0123456789"
+            doctorName: "Олена Коваленко"
+            specialization: "Cardiology"
+            startTime: "2026-05-20T10:00:00+02:00"
+            reminderType: "24h"
+            channelPreference: "email"
+
+    NotificationDeliveredMessage:
+      name: NotificationDeliveredMessage
+      title: Notification Delivered
+      summary: Підтвердження того, що нотифікація дійшла до пацієнта
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/EventHeaders'
+      payload:
+        $ref: '#/components/schemas/NotificationDeliveredPayload'
+      examples:
+        - name: EmailDelivered
+          summary: Email-підтвердження записано доставлено
+          headers:
+            messageId: "msg-d4e5f6a7-b8c9-4012-def0-123456789012"
+            correlationId: "msg-a1b2c3d4-e5f6-4789-abcd-ef0123456789"
+            timestamp: 1747080120000
+            version: "1"
+          payload:
+            notificationId: "notif-e5f6a7b8-c9d0-4123-ef01-234567890123"
+            appointmentId: "f1e2d3c4-b5a6-4789-9012-345678abcdef"
+            patientId: "a1b2c3d4-e5f6-4789-abcd-ef0123456789"
+            channel: "email"
+            deliveredAt: "2026-05-10T14:22:30+02:00"
+            providerMessageId: "ses-abc123def456"
+            status: "delivered"
+
+  # ─────────────────────
+  # SCHEMAS
+  # ─────────────────────
+  schemas:
+
+    # Спільний конверт для всіх подій
+    EventHeaders:
+      type: object
+      description: Стандартний заголовок повідомлення для трасування та дедуплікації.
+      required:
+        - messageId
+        - timestamp
+        - version
+      properties:
+        messageId:
+          type: string
+          description: |
+            Глобально унікальний ID повідомлення (UUID v4).
+            Використовується підписниками для ідемпотентної обробки:
+            якщо повідомлення з таким messageId вже оброблено — пропустити.
+          example: "msg-a1b2c3d4-e5f6-4789-abcd-ef0123456789"
+        correlationId:
+          type: string
+          description: |
+            ID запиту або події, що породила це повідомлення.
+            Дозволяє відстежити ланцюжок подій у distributed tracing (Jaeger, Zipkin).
+          example: "req-0987654321abcdef"
+        timestamp:
+          type: integer
+          format: int64
+          description: Час публікації повідомлення (UNIX epoch, мілісекунди, UTC).
+          example: 1747080000000
+        version:
+          type: string
+          description: |
+            Версія схеми payload. При зміні payload (breaking change)
+            інкрементується для підтримки backward compatibility.
+          enum: ["1", "2"]
+          default: "1"
+
+    # ── Payload: AppointmentCreated ──
+    AppointmentCreatedPayload:
+      type: object
+      description: Бізнес-дані події створення запису на прийом.
+      required:
+        - appointmentId
+        - patientId
+        - doctorId
+        - startTime
+        - endTime
+        - specialization
+      properties:
+        appointmentId:
+          type: string
+          format: uuid
+          description: |
+            Унікальний ідентифікатор запису (UUID v4).
+            Первинний ключ для ідемпотентності в підписниках.
+          example: "f1e2d3c4-b5a6-4789-9012-345678abcdef"
+        patientId:
+          type: string
+          format: uuid
+          description: UUID пацієнта. NotificationService за ним отримує контактні дані.
+          example: "a1b2c3d4-e5f6-4789-abcd-ef0123456789"
+        doctorId:
+          type: string
+          format: uuid
+          description: UUID лікаря. AnalyticsService групує статистику за doctorId.
+          example: "d9e8f7a6-b5c4-4321-9876-fedcba012345"
+        startTime:
+          type: string
+          format: date-time
+          description: |
+            Час початку прийому (ISO 8601 з timezone offset).
+            ОБОВ'ЯЗКОВО включати timezone: ReminderService обчислює дельту
+            до нагадування і помилка на 1 год можлива без timezone.
+          example: "2026-05-20T10:00:00+02:00"
+        endTime:
+          type: string
+          format: date-time
+          description: Час закінчення прийому (ISO 8601 з timezone offset).
+          example: "2026-05-20T10:30:00+02:00"
+        specialization:
+          type: string
+          maxLength: 100
+          description: Спеціалізація лікаря. Використовується в тексті нотифікації та аналітиці.
+          example: "Cardiology"
+        notes:
+          type: string
+          maxLength: 500
+          description: |
+            Необов'язкові примітки пацієнта (скарги, побажання).
+            НЕ повинен містити діагнозів або медичних висновків (PHI).
+          example: "Турбує біль у грудях після фізичного навантаження."
+
+    # ── Payload: AppointmentCancelled ──
+    AppointmentCancelledPayload:
+      type: object
+      description: Бізнес-дані події скасування запису.
+      required:
+        - appointmentId
+        - patientId
+        - doctorId
+        - cancelledBy
+        - cancelledAt
+      properties:
+        appointmentId:
+          type: string
+          format: uuid
+          example: "f1e2d3c4-b5a6-4789-9012-345678abcdef"
+        patientId:
+          type: string
+          format: uuid
+          example: "a1b2c3d4-e5f6-4789-abcd-ef0123456789"
+        doctorId:
+          type: string
+          format: uuid
+          example: "d9e8f7a6-b5c4-4321-9876-fedcba012345"
+        cancelledBy:
+          type: string
+          enum: [patient, admin, system]
+          description: Ініціатор скасування. AuditService зберігає для GDPR-аудиту.
+          example: "patient"
+        cancelledAt:
+          type: string
+          format: date-time
+          description: Час скасування (ISO 8601 з timezone).
+          example: "2026-05-15T08:30:00+02:00"
+        reason:
+          type: string
+          maxLength: 300
+          description: Причина скасування (необов'язково).
+          example: "Конфлікт у розкладі"
+
+    # ── Payload: AppointmentReminder ──
+    AppointmentReminderPayload:
+      type: object
+      description: Дані нагадування для NotificationService.
+      required:
+        - appointmentId
+        - patientId
+        - doctorName
+        - specialization
+        - startTime
+        - reminderType
+      properties:
+        appointmentId:
+          type: string
+          format: uuid
+          example: "f1e2d3c4-b5a6-4789-9012-345678abcdef"
+        patientId:
+          type: string
+          format: uuid
+          example: "a1b2c3d4-e5f6-4789-abcd-ef0123456789"
+        doctorName:
+          type: string
+          description: Повне ім'я лікаря для включення у текст нотифікації.
+          example: "Олена Коваленко"
+        specialization:
+          type: string
+          example: "Cardiology"
+        startTime:
+          type: string
+          format: date-time
+          example: "2026-05-20T10:00:00+02:00"
+        reminderType:
+          type: string
+          enum: [24h, 1h]
+          description: Тип нагадування; визначає шаблон повідомлення.
+          example: "24h"
+        channelPreference:
+          type: string
+          enum: [email, sms, push]
+          description: Бажаний канал доставки нотифікації (із профілю пацієнта).
+          example: "email"
+
+    # ── Payload: NotificationDelivered ──
+    NotificationDeliveredPayload:
+      type: object
+      description: Підтвердження доставки нотифікації від провайдера.
+      required:
+        - notificationId
+        - appointmentId
+        - patientId
+        - channel
+        - deliveredAt
+        - status
+      properties:
+        notificationId:
+          type: string
+          format: uuid
+          description: Внутрішній UUID нотифікації (первинний ключ у NotificationService).
+          example: "notif-e5f6a7b8-c9d0-4123-ef01-234567890123"
+        appointmentId:
+          type: string
+          format: uuid
+          example: "f1e2d3c4-b5a6-4789-9012-345678abcdef"
+        patientId:
+          type: string
+          format: uuid
+          example: "a1b2c3d4-e5f6-4789-abcd-ef0123456789"
+        channel:
+          type: string
+          enum: [email, sms, push]
+          example: "email"
+        deliveredAt:
+          type: string
+          format: date-time
+          description: Час підтвердження доставки від провайдера (ISO 8601).
+          example: "2026-05-10T14:22:30+02:00"
+        providerMessageId:
+          type: string
+          description: ID повідомлення у системі провайдера (AWS SES, Twilio тощо).
+          example: "ses-abc123def456"
+        status:
+          type: string
+          enum: [delivered, bounced, failed]
+          description: Статус доставки від провайдера.
+          example: "delivered"
+
+  # ─────────────────────
+  # SECURITY SCHEMES
+  # ─────────────────────
+  securitySchemes:
+    saslScram:
+      type: scramSha256
+      description: |
+        SASL/SCRAM-SHA-256 автентифікація для підключення до Kafka.
+        Облікові дані зберігаються у Vault і ротуються кожні 90 днів.
+        Кожен мікросервіс має окремий service account з мінімально
+        необхідними правами на read або write для конкретних топіків.
